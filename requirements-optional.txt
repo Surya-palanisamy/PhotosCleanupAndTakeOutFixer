@@ -1,0 +1,4 @@
+# Optional system monitoring, additional time zones, image verification and similarity.
+psutil
+tzdata
+Pillow

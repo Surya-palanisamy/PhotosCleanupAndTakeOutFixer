@@ -1,0 +1,93 @@
+name: Build Takeout Manager for Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-optional.txt
+      - name: Run regression suite
+        run: python -m unittest discover -s tests -v
+
+  build-windows:
+    needs: regression-tests
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install desktop dependencies
+        run: python -m pip install -r requirements-desktop.txt
+      - name: Build desktop executable and companion files
+        run: >-
+          python -m PyInstaller --noconfirm --clean --windowed
+          --icon assets/app.ico --onedir --name TakeoutManager
+          --add-data "web;web" --add-data "assets;assets"
+          --collect-all PIL --collect-all tzdata --collect-all webview desktop.py
+      - name: Build single-file portable executable
+        run: >-
+          python -m PyInstaller --noconfirm --clean --windowed
+          --icon assets/app.ico --onefile --name TakeoutManagerPortable
+          --add-data "web;web" --add-data "assets;assets"
+          --collect-all PIL --collect-all tzdata --collect-all webview desktop.py
+      - name: Verify and package build outputs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'dist/TakeoutManager/TakeoutManager.exe' -PathType Leaf)) { throw 'Desktop executable missing' }
+          if (!(Test-Path 'dist/TakeoutManagerPortable.exe' -PathType Leaf)) { throw 'Portable executable missing' }
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item 'dist/TakeoutManagerPortable.exe' 'release/TakeoutManagerPortable.exe'
+          Compress-Archive -Path 'dist/TakeoutManager' -DestinationPath 'release/TakeoutManagerDesktop.zip' -Force
+          Get-ChildItem release -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TakeoutManager-Windows-x64
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: TakeoutManager-Windows-x64
+          path: release
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/TakeoutManagerPortable.exe release/TakeoutManagerDesktop.zip release/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release/TakeoutManagerPortable.exe release/TakeoutManagerDesktop.zip release/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "Takeout Manager $TAG" --generate-notes
+          fi

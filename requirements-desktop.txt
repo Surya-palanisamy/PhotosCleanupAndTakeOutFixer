@@ -1,0 +1,3 @@
+-r requirements-optional.txt
+pywebview>=5,<7
+pyinstaller>=6,<7
