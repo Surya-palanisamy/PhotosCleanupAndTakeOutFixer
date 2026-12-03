@@ -133,5 +133,5 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(calls[-1][0],200)
         html=calls[-1][1]
         self.assertIn(f'<title>Takeout Manager V{VERSION}</title>',html)
-        self.assertIn(f'for Google Photos · V{VERSION}</small>',html)
+        self.assertIn(f'Google &amp; Ente Photos · V{VERSION}</small>',html)
         self.assertNotIn('__APP_VERSION__',html)

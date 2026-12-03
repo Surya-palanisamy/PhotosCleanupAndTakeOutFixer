@@ -1,4 +1,4 @@
-#define MyAppVersion "3.12"
+#define MyAppVersion "3.13"
 [Setup]
 AppId=TakeoutManager.Motion
 AppName=Takeout Manager

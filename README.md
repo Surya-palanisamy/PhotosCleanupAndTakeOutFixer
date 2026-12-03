@@ -1,12 +1,24 @@
-# Takeout Manager for Google Photos
+# Takeout Manager for Google Photos and Ente Photos
 
-**Version 3.12 — Motion Edition**
+**Version 3.13 — Ente Export Support**
 
-A local-first Windows application that restores the original dates, locations and filenames of photos and videos exported using **Google Takeout**. It also helps you find duplicate images, inspect your media library and recover previous restoration sessions.
+A local-first Windows application that restores capture dates and metadata from **Google Takeout** and **Ente Photos** exports. The Google workflow can also correct filenames; Ente copies preserve the names and folders from the export. It also helps you find duplicate images, inspect your media library and recover previous restoration sessions.
 
 Takeout Manager combines a Python processing engine with a responsive HTML, CSS and JavaScript interface. It can run in a web browser on your computer or as a standalone Windows desktop application.
 
 > **Important:** Your media is processed locally. No photo upload or cloud account is required. Filesystem dates can be restored without ExifTool; writing embedded metadata requires ExifTool and your permission. Keep a backup of your original export before applying changes.
+
+## Quick start: Ente Photos Export
+
+1. In Ente Photos Desktop, open **Settings → Export data**, choose an export folder, and complete the export. An [Ente CLI export](https://help-content.ente.io/help/cli/photos) works too. Pause continuous exports while you restore.
+2. Extract this application's source ZIP and open **start.bat** on Windows (Python 3.10+). In **Restore dates**, set **Source type → Ente Photos Export**.
+3. Select **one Ente export folder or one ZIP** containing that folder, with album structure intact. Do not move, merge, or rename its JSON sidecars.
+4. Choose a separate **Destination** folder, not inside or above the export. Keep **Embedded dates** off for filesystem-only restoration. Enable embedded dates for supported files, and GPS or captions as needed; ExifTool requires permission.
+5. Select **Scan & preview**, review **Export capture date**, **Export GPS**, and **Export caption** on the preview, then **Apply / resume**. Unmatched or conflicting metadata is reported; those files are not copied.
+
+For example, `Holidays/photo.jpg` matches `Holidays/metadata/photo.jpg.json`; earlier CLI exports use `Holidays/.meta/photo.jpg.json`. The app uses `photoTakenTime` first and falls back to `creationTime` for older Ente sidecars; it does not infer dates from filenames in Ente mode. Existing GPS stays in place if the sidecar has no usable location. The restored copies preserve album paths and filenames, including split Live Photo components when each has usable sidecar metadata. Separate album copies remain separate, even when the exports share hard links. Export and album bookkeeping JSON and `Trash/` are ignored.
+
+The app never writes into the Ente export, never removes its JSON, and never reuses or overwrites existing Ente output media. Unmatched files and metadata stay in the original export, so the restored folder is **not** a replacement for that backup. No direct server backup, sign-in, upsync, or Ente database access is included. See [Ente’s export documentation](https://help-content.ente.io/help/photos/features/backup-and-sync/export).
 
 ## The issue
 

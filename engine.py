@@ -86,25 +86,42 @@ def gps(v,k):
     except (KeyError,TypeError,ValueError): pass
     return None,None,None
 
+ENTE_SIDECAR_DIRS={'metadata','.meta'}
+
+def entry_parts(e):
+    path=PurePosixPath(e['relative_path']) if e['member'] else Path(e['relative_path'])
+    return path.parts
+
+def ente_include(parts):
+    dirs={p.casefold() for p in parts[:-1]}
+    if 'trash' in dirs: return False
+    name=parts[-1].casefold()
+    if ext(name)=='json':
+        return len(parts)>1 and parts[-2].casefold() in ENTE_SIDECAR_DIRS and ext(name[:-5]) in MEDIA
+    return not (dirs & ENTE_SIDECAR_DIRS)
+
 def collect(c,app,issues):
-    entries=[]; seen=set()
+    entries=[]; seen=set(); ente=c.get('source_type')=='ente'
     for raw in c['sources']:
         if not app.waiting(): raise InterruptedError('Scan stopped')
         p=Path(raw).absolute()
         if linked(p): raise ValueError(f'Reparse point not allowed: {p}')
         if p.is_dir():
+            if ente and p.name.casefold()=='trash': continue
             def err(e): issues.append(issue(p,'scan_error',e))
             for root,dirs,files in os.walk(long(p),onerror=err,followlinks=False):
                 if not app.waiting(): raise InterruptedError('Scan stopped')
-                dirs[:]=[d for d in dirs if not linked(Path(root)/d)]
+                dirs[:]=[d for d in dirs if not linked(Path(root)/d) and not (ente and d.casefold()=='trash')]
                 for name in files:
                     if ext(name) not in MEDIA|{'json'}: continue
                     f=Path(root)/name
+                    rel=f.relative_to(Path(long(p)))
+                    if ente and not ente_include(rel.parts): continue
                     try:
                         if f.is_symlink() or getattr(f.lstat(),'st_file_attributes',0)&0x400: continue
                         s=f.stat(); key=path_key(f)
-                        if key in seen: continue
-                        seen.add(key); entries.append(dict(source=str(f),member='',zip_index='',relative_path=str(f.relative_to(Path(long(p)))),group=os.path.normcase(str(f.parent)),name=name,size=s.st_size,mtime=s.st_mtime_ns,archive_mtime=''))
+                        if not stat.S_ISREG(s.st_mode) or key in seen: continue
+                        seen.add(key); entries.append(dict(source=str(f),member='',zip_index='',relative_path=str(rel),group=os.path.normcase(str(f.parent)),name=name,size=s.st_size,mtime=s.st_mtime_ns,archive_mtime=''))
                     except OSError as e: issues.append(issue(f,'scan_error',e))
         elif p.is_file() and ext(p.name)=='zip':
             key=path_key(p)
@@ -116,6 +133,7 @@ def collect(c,app,issues):
                     if not safe_member(info.filename) or stat.S_ISLNK(info.external_attr>>16):
                         issues.append(issue(info.filename,'unsafe_zip_path','Skipped')); continue
                     rel=PurePosixPath(info.filename); name=rel.name
+                    if ente and not ente_include(rel.parts): continue
                     if ext(name) in MEDIA|{'json'}: entries.append(dict(source=str(p),member=info.filename,zip_index=i,relative_path=info.filename,group='ZIP:'+str(rel.parent).casefold(),name=name,size=info.file_size,mtime='',archive_mtime=mtime))
         else: raise ValueError(f'Invalid source: {p}')
     return entries
@@ -128,7 +146,7 @@ def archive(p):
         z=zipfile.ZipFile(long(p)); _local.zip=z
     return z
 
-def read_meta(e):
+def read_meta(e,ente=False):
     if e['size']>4*1024*1024: raise ValueError('JSON exceeds 4 MiB')
     if e['member']:
         z=archive(e['source']); data=z.read(z.infolist()[e['zip_index']])
@@ -136,7 +154,7 @@ def read_meta(e):
         with open(long(e['source']),'rb') as f: data=f.read(4*1024*1024+1)
     if len(data)>4*1024*1024: raise ValueError('JSON exceeds 4 MiB')
     v=json.loads(data.decode('utf-8-sig'))
-    if not isinstance(v,dict) or not ('photoTakenTime' in v or 'geoData' in v or ('creationTime' in v and ext(str(v.get('title',''))) in MEDIA)): return None
+    if not isinstance(v,dict) or not ('photoTakenTime' in v or 'geoData' in v or ('creationTime' in v and (ente or ext(str(v.get('title',''))) in MEDIA))): return None
     return dict(e=e,title=str(v.get('title','')),taken=timestamp(v,'photoTakenTime'),created=timestamp(v,'creationTime'),gps=gps(v,'geoData'),original_gps=gps(v,'geoDataExif'),description=str(v.get('description','')),hash=hashlib.sha256(data).hexdigest())
 
 def match(e,idx,metas):
@@ -190,13 +208,20 @@ def parallel(items,fn,app,workers_count):
                 except Exception as e:yield x,None,str(e)
 
 def scan(d,c,app):
+    ente=c.get('source_type')=='ente'
+    if ente:
+        from destination import validate
+        validate(c)
     issues=[]; app.phase('Indexing',0); entries=collect(c,app,issues)
     media=[e for e in entries if ext(e['name']) in MEDIA];
     inventory=[dict(id='media-'+str(i),path=label(e),source=e['source'],member=e['member'],zip_index=e['zip_index'],relative_path=e['relative_path'],size=e['size'],scan_mtime_ns=e['mtime'],archive_mtime_ns=e['archive_mtime']) for i,e in enumerate(media)]
     append(d/'inventory.tmp',INVENTORY,inventory); os.replace(d/'inventory.tmp',d/'inventory.csv')
     js=[e for e in entries if ext(e['name'])=='json']; metas=[]
+    ente_candidates=defaultdict(int)
+    if ente:
+        for e in js: ente_candidates[entry_parts(e)[:-2],e['name'].casefold()]+=1
     app.phase('Reading JSON',len(js))
-    for e,m,err in parallel(js,read_meta,app,c['workers']):
+    for e,m,err in parallel(js,lambda e:read_meta(e,ente),app,c['workers']):
         if err: issues.append(issue(label(e),'invalid_json',err))
         elif m is None: issues.append(issue(label(e),'non_media_json','Not a photo sidecar'))
         else: metas.append(m)
@@ -204,17 +229,28 @@ def scan(d,c,app):
     if app.stop.is_set(): raise InterruptedError('Scan stopped')
     idx=defaultdict(list)
     for i,m in enumerate(metas):
-        e=m['e']; idx[e['group'],e['name'].casefold()].append(i)
-        if m['title']: idx[e['group'],'title:'+m['title'].casefold()].append(i)
+        e=m['e']
+        if ente:
+            idx[entry_parts(e)[:-2],e['name'].casefold()].append(i)
+        else:
+            idx[e['group'],e['name'].casefold()].append(i)
+            if m['title']: idx[e['group'],'title:'+m['title'].casefold()].append(i)
     used=set(); jobs=[]; dest=defaultdict(int)
     for e in media:
-        if e['member']: dest[e['relative_path'].casefold()]+=1
+        if e['member'] or ente: dest[tuple(part.casefold() for part in entry_parts(e))]+=1
     app.phase('Matching',len(media))
     for e in media:
         if not app.waiting(): raise InterruptedError('Scan stopped')
         try:
             override=c.get('manual_matches',{}).get(label(e))
-            if override:
+            if ente:
+                # Ente may sanitize a physical filename while preserving the original title.
+                # Match by exported filename and album, not by title across albums.
+                key=entry_parts(e)[:-1],e['name'].casefold()+'.json'
+                if ente_candidates[key]>1: raise ValueError('Multiple Ente sidecar matches')
+                hits=idx[key]
+                i,method=(hits[0],'ente_exact') if hits else (None,'')
+            elif override:
                 hits=[n for n,v in enumerate(metas) if label(v['e'])==override]
                 if len(hits)!=1: raise ValueError('Manual sidecar not found or ambiguous')
                 i,method=hits[0],'manual'
@@ -222,24 +258,29 @@ def scan(d,c,app):
             m=metas[i] if i is not None else None
             if i is not None: used.add(i)
             ts=m['taken'] if m else None
-            if ts is None and c['filename_fallback']:
+            if ente and ts is None and m and m['created'] is not None:
+                ts=m['created']; method='ente_creation_time'
+            if ts is None and not ente and c['filename_fallback']:
                 f=FILENAME.search(e['name'])
                 if f: ts=int(datetime.strptime(''.join(f.groups()),'%Y%m%d%H%M%S').replace(tzinfo=tz(c)).timestamp()); method='filename_fallback'
             if ts is None: raise ValueError('Missing photoTakenTime')
-            if e['member']:
-                if not c['output']: raise ValueError('ZIP output folder required')
-                if dest[e['relative_path'].casefold()]>1: raise ValueError('Multiple ZIP members share output path')
-                p=Path(c['output']).absolute().joinpath(*PurePosixPath(e['relative_path']).parts)
+            if e['member'] or ente:
+                if not c['output']: raise ValueError('Output folder required')
+                parts=entry_parts(e)
+                if dest[tuple(part.casefold() for part in parts)]>1: raise ValueError('Multiple media files share output path')
+                if ente and not safe_member('/'.join(parts)): raise ValueError('Invalid Ente output path')
+                p=Path(c['output']).absolute().joinpath(*parts)
                 reuse=False
                 if linked(p): raise ValueError('Output is a reparse point')
                 if os.path.lexists(long(p)):
                     policy=c.get('existing_policy','reject')
                     if policy=='skip':
                         issues.append(issue(label(e),'existing_skipped','Existing destination preserved')); app.tick('skipped'); continue
-                    if policy!='reuse': raise ValueError('Output already exists; choose a new destination or review conflicts')
+                    if policy!='reuse' or ente: raise ValueError('Output already exists; choose a new destination or review conflicts')
                     verify_existing(e,p); reuse=True
             else: p=Path(e['source']); reuse=False
             g=m['gps'] if m else (None,)*3; og=m['original_gps'] if m else (None,)*3
+            if ente and g[0] is None: g=og
             jobs.append(dict(id=len(jobs)+1,reuse_existing='1' if reuse else '',path=str(p),source=e['source'],member=e['member'],zip_index=e['zip_index'],relative_path=e['relative_path'],size=e['size'],scan_mtime_ns=e['mtime'],archive_mtime_ns=e['archive_mtime'],json_source=m['e']['source'] if m else '',json_member=m['e']['member'] if m else '',json_hash=m['hash'] if m else '',match_method=method,json_photo_taken_time=m['taken'] if m else None,json_creation_time=m['created'] if m else None,target_timestamp=ts,target_date_local=date(ts,c).isoformat(),json_latitude=g[0],json_longitude=g[1],json_altitude=g[2],json_exif_latitude=og[0],json_exif_longitude=og[1],json_exif_altitude=og[2],description=m['description'] if m else ''))
             app.tick('ok')
         except Exception as ex: issues.append(issue(label(e),'unresolved',ex)); app.tick('skipped')
@@ -251,7 +292,7 @@ def scan(d,c,app):
     inspected={}
     def preview(j):
         e=by_label[j['source']+('!/'+j['member'] if j['member'] else '')]; info=intelligence.inspect(e)
-        if c.get('_exiftool_allowed',True) and c.get('repair_media') and not j['member'] and (shutil.which(c['exiftool']) or Path(c['exiftool']).is_file()):
+        if not ente and c.get('_exiftool_allowed',True) and c.get('repair_media') and not j['member'] and (shutil.which(c['exiftool']) or Path(c['exiftool']).is_file()):
             out,_=exif(c,['-j','-G1','-FileType'],j['path']); typ=json.loads(out)[0].get('File:FileType'); info['detected_type']=typ or info['detected_type']; info['confirmed']=bool(typ)
         return info
     for j,info,err in parallel(jobs,preview,app,c['workers']):
@@ -557,10 +598,46 @@ def extract(j):
         with open(long(path),'rb') as f:
             for chunk in iter(lambda:f.read(1024*1024),b''):crc=zlib.crc32(chunk,crc)
         if crc!=info.CRC:raise ValueError('Extracted file CRC changed')
-    saved=journal.extraction(session_dir,j['id']) if session_dir else None
+    commit_copy(p,session_dir,j['id'],lambda:z.open(info),validate_stage)
+
+def copy_ente(j):
+    p=Path(j['path']); src=Path(j['source'])
+    if linked(src) or path_key(src).casefold()==path_key(p).casefold(): raise ValueError('Unsafe Ente source')
+    def fingerprint(s): return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns
+    source=os.stat(long(src))
+    if not stat.S_ISREG(source.st_mode) or (source.st_size,source.st_mtime_ns)!=(int(j['size']),int(j['scan_mtime_ns'])):
+        raise ValueError('Ente source changed since preview')
+    @contextmanager
+    def open_source():
+        with open(long(src),'rb') as f:
+            if fingerprint(os.fstat(f.fileno()))!=fingerprint(source): raise ValueError('Ente source changed')
+            yield f
+            if fingerprint(os.fstat(f.fileno()))!=fingerprint(source) or fingerprint(os.stat(long(src)))!=fingerprint(source):
+                raise ValueError('Ente source changed while copying')
+    def validate_stage(path):
+        if intelligence.hash_path(long(path))!=intelligence.hash_path(long(src)):
+            raise ValueError('Recovered Ente copy differs from source')
+    commit_copy(p,j.get('_session'),j['id'],open_source,validate_stage)
+
+def verify_ente_sidecar(j):
+    source=j['json_source']; member=j['json_member']; limit=4*1024*1024
+    if not source or linked(source): raise ValueError('Ente sidecar missing or linked')
+    if member:
+        if os.stat(long(source)).st_mtime_ns!=int(j['archive_mtime_ns']): raise ValueError('Ente ZIP changed since preview')
+        z=archive(source); info=z.getinfo(member)
+        if info.file_size>limit: raise ValueError('Ente sidecar exceeds 4 MiB')
+        with z.open(info) as f: data=f.read(limit+1)
+    else:
+        if not stat.S_ISREG(os.stat(long(source)).st_mode): raise ValueError('Invalid Ente sidecar file')
+        with open(long(source),'rb') as f: data=f.read(limit+1)
+    if len(data)>limit or hashlib.sha256(data).hexdigest()!=j['json_hash']:
+        raise ValueError('Ente sidecar changed since preview; scan again')
+
+def commit_copy(p,session_dir,job_id,open_source,validate_stage):
+    saved=journal.extraction(session_dir,job_id) if session_dir else None
     if saved:
         stage=Path(saved[0]); ident=saved[1]
-        if stage.parent!=p.parent or not stage.name.startswith('.takeout-stage-') or linked(stage):raise ValueError('Unsafe ZIP staging journal')
+        if stage.parent!=p.parent or not stage.name.startswith('.takeout-stage-') or linked(stage):raise ValueError('Unsafe copy staging journal')
         if saved[2]=='pending':
             if stage.exists() and identity(stage)==ident:stage.unlink()
         elif p.exists() and identity(p)==ident:
@@ -576,10 +653,10 @@ def extract(j):
     committed=False
     try:
         with os.fdopen(fd,'wb') as f:
-            if session_dir:journal.extraction(session_dir,j['id'],stage,identity(stage),'pending')
-            with z.open(info) as r: shutil.copyfileobj(r,f,1024*1024)
+            if session_dir:journal.extraction(session_dir,job_id,stage,identity(stage),'pending')
+            with open_source() as r: shutil.copyfileobj(r,f,1024*1024)
             f.flush(); os.fsync(f.fileno())
-        if session_dir: journal.extraction(session_dir,j['id'],stage,identity(stage)); committed=True
+        if session_dir: journal.extraction(session_dir,job_id,stage,identity(stage)); committed=True
         move_no_clobber(stage,p)
     except Exception:
         if not committed: stage.unlink(missing_ok=True)
@@ -593,9 +670,19 @@ def move_no_clobber(src,dest):
 def prepare(c,j):
     p=j['path']
     if linked(p): raise ValueError('Reparse point detected')
+    ente=c.get('source_type')=='ente'
+    if ente:
+        from destination import validate
+        _,root=validate(c)
+        rel=entry_parts(j)
+        if not safe_member('/'.join(rel)) or path_key(root.joinpath(*rel))!=path_key(p):
+            raise ValueError('Invalid Ente destination; scan again')
+        verify_ente_sidecar(j)
     if j['member']:
-        if j.get('reuse_existing')=='1': verify_existing(j,p)
+        if j.get('reuse_existing')=='1' and not ente: verify_existing(j,p)
         else: extract(j)
+    elif ente:
+        copy_ente(j)
     else:
         s=os.stat(long(p))
         if s.st_nlink>1: raise ValueError('Hard-linked file; separate copies before editing')
@@ -603,11 +690,14 @@ def prepare(c,j):
     original=times(p); ident=identity(p)
     v=embedded(c,p) if c['embedded'] or (c.get('_exiftool_allowed',True) and c.get('repair_media') and (shutil.which(c['exiftool']) or Path(c['exiftool']).is_file())) else ({'File:FileType':j.get('detected_type','')} if j.get('detected_type')!='TIFF' else {})
     return dict(j,original_created_ns=original[0],original_modified_ns=original[1],original_accessed_ns=original[2],original_embedded_metadata=json.dumps(v,ensure_ascii=False,separators=(',',':')),file_identity=ident,original_sha256=intelligence.hash_path(long(p)) if c.get('recovery_hashes',True) else '')
+def wants_embedded(c,path):
+    return c['embedded'] and (c.get('source_type')!='ente' or ext(path) in PHOTO|VIDEO|{'gif'})
+
 def apply_one(c,j,b):
     p=locate_media(c,j,b,rename=True)
     if linked(p) or os.stat(long(p)).st_nlink!=1: raise ValueError('Unsafe linked media')
-    note=''
-    if c['embedded']:
+    note='Verified warning: embedded tags are not supported for this format' if c['embedded'] and not wants_embedded(c,p) else ''
+    if wants_embedded(c,p):
         actual=dict(j,path=str(p)); is_jpeg=ext(p) in {'jpg','jpeg','jpe'}
         if is_jpeg:
             for marker in (Path(j['_session'])/'jpeg_recovery'/str(j['id'])).glob('*/pending.json'):
@@ -623,7 +713,7 @@ def apply_one(c,j,b):
 
 def record(j,status,msg=''): return dict(id=j['id'],path=j['path'],status=status,message=msg,sha256=j.get('sha256',''))
 def cleanup(d,c,jobs,app):
-    if c['cleanup']=='keep': return
+    if c.get('source_type')=='ente' or c['cleanup']=='keep': return
     if any(j['match_method']=='filename_fallback' for j in jobs) or any(r['kind'] not in ('non_media_json','unmatched_json') for r in read_csv(d/'issues.csv')): app.log('JSON cleanup blocked: unresolved scan issues'); return
     paths={j['json_source']:j['json_hash'] for j in jobs if j['json_source'] and not j['json_member']}
     verified=[]
@@ -674,7 +764,7 @@ def _apply(d,c,app,again=False):
                     t=int(j['target_timestamp'])*10**9
                     p=locate_media(c,j,backup[j['id']]);
                     if any((Path(d)/'jpeg_recovery'/str(j['id'])).glob('*/pending.json')): raise ValueError('Interrupted JPEG commit; review before-copy')
-                    if c['embedded']: verify_embedded(c,dict(j,path=str(p))); set_times(p,t,t,t)
+                    if wants_embedded(c,p): verify_embedded(c,dict(j,path=str(p))); set_times(p,t,t,t)
                     verify_times(p,(t,t,t)); success.add(j['id']); app.tick('skipped')
                 except Exception:
                     if j['id'] in backup: ready.append(j)
@@ -736,6 +826,7 @@ def fix_names(d,c,app):
     Never edit embedded media, never guess the identity of a moved/replaced file.
     Journal new destination in backup.csv before any rename, so restart is safe.
     """
+    if c.get('source_type')=='ente': raise ValueError('Ente exports keep their original filenames and Live Photo pairs')
     jobs={r['id']:r for r in read_csv(d/'plan.csv')}
     backups=read_csv(d/'backup.csv'); latest={r['id']:r for r in read_csv(d/'results.csv')}
     settings=dict(c,rename_mismatch=True) if c.get('strict_filename') else dict(c,rename_mismatch=True,rename_undated=True,rename_time=True)

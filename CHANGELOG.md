@@ -1,5 +1,12 @@
 # Release history
 
+## V3.13 — Ente Export Support
+
+- Added an Ente Photos Export source in Restore dates for an export folder or ZIP.
+- Reads per-album `metadata/` and legacy `.meta/` sidecars. Preserves paths and names in a separate destination; never edits the Ente export or deletes its sidecars.
+- Added coverage for duplicate names across albums, Live Photo component filenames, changed or conflicting sidecars, hard-linked exports, and output conflicts.
+- Google Takeout remains the default.
+
 ## V3.12 — Motion Edition settings polish
 
 - Theme-aware native Settings dropdowns with aligned labels, matching control sizes, custom chevrons, keyboard focus and responsive wrapping.

@@ -48,7 +48,7 @@ INSTALL_LOCK=threading.Lock()
 
 def config(c):
     if not isinstance(c,dict): raise ValueError('Invalid configuration')
-    defaults=dict(persistent=True,adaptive=False,descriptions=False,recovery_hashes=True,manual_matches={},rename_mismatch=True,rename_undated=True,rename_time=True,strict_filename=True,force_rename=False,repair_media=True,sources=[],output='',workers=8,timezone='Asia/Kolkata',embedded=True,location=True,clear_missing_gps=False,filename_fallback=False,cleanup='keep',existing_policy='reject',exiftool='exiftool.exe')
+    defaults=dict(source_type='google',persistent=True,adaptive=False,descriptions=False,recovery_hashes=True,manual_matches={},rename_mismatch=True,rename_undated=True,rename_time=True,strict_filename=True,force_rename=False,repair_media=True,sources=[],output='',workers=8,timezone='Asia/Kolkata',embedded=True,location=True,clear_missing_gps=False,filename_fallback=False,cleanup='keep',existing_policy='reject',exiftool='exiftool.exe')
     defaults.update({k:c[k] for k in defaults if k in c}); c=defaults
     if not isinstance(c['sources'],list) or not c['sources'] or not all(isinstance(x,str) and Path(x).is_absolute() for x in c['sources']): raise ValueError('Select absolute source paths')
     if c['output'] and not Path(c['output']).is_absolute(): raise ValueError('Choose absolute output path')
@@ -58,6 +58,12 @@ def config(c):
     if c['adaptive']: c['workers']=min(c['workers'],max(2,min(12,os.cpu_count() or 4)))
     if c['existing_policy'] not in ('reject','skip','reuse'): raise ValueError('Invalid destination policy')
     if c['cleanup'] not in ('keep','delete','archive'): raise ValueError('Invalid cleanup mode')
+    if c['source_type'] not in ('google','ente'): raise ValueError('Invalid source type')
+    if c['source_type']=='ente':
+        # An Ente run only edits independently copied media, not its backup.
+        c.update(cleanup='keep',rename_mismatch=False,force_rename=False,repair_media=False,
+                 clear_missing_gps=False,filename_fallback=False,manual_matches={})
+        if c['existing_policy']=='reuse': raise ValueError('Choose a new Ente destination or skip existing files')
     if c['location'] and not c['embedded']: c['location']=False
     if not isinstance(c['exiftool'],str) or not c['exiftool']: raise ValueError('Enter ExifTool executable')
     if c['exiftool']=='exiftool.exe':
@@ -159,7 +165,7 @@ def files_view(q):
             for r in plan:
                 v=latest.get(r['id'],{}); b=saved.get(r['id'],{}); path=v.get('path') or r['path']; typ='videos' if engine.ext(b.get('planned_path') or path) in engine.VIDEO_NAMES else 'images'
                 outcome={'ok':'completed','failed':'errors','undone':'pending'}.get(v.get('status'),'pending')
-                items.append(dict(id=r['id'],path=path,original=r['path'],proposed=b.get('planned_path') or r.get('proposed_path',''),health=r.get('health',''),detected_type=r.get('detected_type',''),relative=r['relative_path'],source=r['source'] if r['member'] else str(Path(r['source']).parent),size=int(r['size']),type=typ,outcome=outcome,message=v.get('message',''),date=r['target_date_local'],latitude=r['json_latitude'],longitude=r['json_longitude'],match=r['match_method'],rename=False,seq=sequence.get(r['id'],-1)))
+                items.append(dict(id=r['id'],path=path,original=r['member'] or r['source'],description=r.get('description',''),proposed=b.get('planned_path') or r.get('proposed_path',''),health=r.get('health',''),detected_type=r.get('detected_type',''),relative=r['relative_path'],source=r['source'] if r['member'] else str(Path(r['source']).parent),size=int(r['size']),type=typ,outcome=outcome,message=v.get('message',''),date=r['target_date_local'],latitude=r['json_latitude'],longitude=r['json_longitude'],match=r['match_method'],rename=False,seq=sequence.get(r['id'],-1)))
             c=json.loads((d/'config.json').read_text(encoding='utf8')) if (d/'config.json').exists() else {}
             for item,r in zip(items,plan): item['rename']=engine.name_mismatch(c,r)
             for i,r in enumerate(issues):
@@ -299,7 +305,7 @@ def preview_path(sid,id):
     j,b,v=detail(sid,id)
     if b:
         c=json.loads((session(sid)/'config.json').read_text(encoding='utf8')); p=engine.locate_media(c,j,b)
-    elif not j['member']: p=Path(j['path'])
+    elif not j['member']: p=Path(j['source'] or j['path'])
     else: raise ValueError('Preview is available after ZIP extraction')
     if engine.linked(p) or not p.is_file(): raise ValueError('Media unavailable')
     return p
@@ -509,7 +515,9 @@ class Handler(BaseHTTPRequestHandler):
             if not 0<n<=1024*1024: raise ValueError('Invalid body size')
             r=json.loads(self.rfile.read(n)); action=r['action']
             if action not in ('scan','duplicates','health','benchmark','import_csv','apply','reapply','apply_selected','retry_failed','undo','fix_names','undo_names','undo_embedded','restore_json'): raise ValueError('Unknown action')
-            new=action in ('scan','duplicates','health','benchmark','import_csv'); c=config(r.get('config')) if new else None;
+            new=action in ('scan','duplicates','health','benchmark','import_csv')
+            raw=r.get('config')
+            c=config(dict(raw,source_type='google') if action!='scan' and isinstance(raw,dict) else raw) if new else None
             if action=='duplicates':
                 opts=r.get('options',{}); c=duplicate_sources(c,opts.get('scope','all'))
                 mode=opts.get('mode','exact'); threshold=int(opts.get('similarity',95))
